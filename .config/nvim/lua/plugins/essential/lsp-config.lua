@@ -6,21 +6,26 @@ return {
 
 			-- mason-lspconfig only manages LSP servers, so non-LSP tools used by
 			-- none-ls (linters/formatters) are installed here.
+			-- `needs`: system executable Mason's installer requires. Tools are
+			-- skipped on machines without it (e.g. the homelab server has no
+			-- npm/unzip) instead of failing loudly on every startup.
 			local tools = {
-				"markdownlint", -- markdown linting + --fix formatting
-				"stylua",
+				{ "markdownlint", needs = "npm" }, -- markdown linting + --fix formatting
+				{ "stylua", needs = "unzip" },
 				-- nvim-treesitter's `main` branch shells out to the tree-sitter
 				-- CLI to build parsers; without it every install fails with
 				-- ENOENT: 'tree-sitter'.
-				"tree-sitter-cli",
+				{ "tree-sitter-cli" },
 			}
 
 			local registry = require("mason-registry")
 			registry.refresh(function()
-				for _, name in ipairs(tools) do
-					local ok, pkg = pcall(registry.get_package, name)
-					if ok and not pkg:is_installed() then
-						pkg:install()
+				for _, tool in ipairs(tools) do
+					if not tool.needs or vim.fn.executable(tool.needs) == 1 then
+						local ok, pkg = pcall(registry.get_package, tool[1])
+						if ok and not pkg:is_installed() then
+							pkg:install()
+						end
 					end
 				end
 			end)
@@ -36,14 +41,16 @@ return {
 			-- `go install golang.org/x/tools/gopls@latest`, and current gopls
 			-- requires Go >= 1.26 while Tiledmedia's toolchain is 1.23.2, so the
 			-- install always fails. It is wired up from GOPATH below instead.
+			local ensure_installed = { "lua_ls", "marksman", "rust_analyzer", "tinymist" }
+			-- jsonls is an npm package; skip it where npm is missing.
+			if vim.fn.executable("npm") == 1 then
+				table.insert(ensure_installed, "jsonls")
+			end
 			require("mason-lspconfig").setup({
-				ensure_installed = {
-					"lua_ls",
-					"jsonls",
-					"marksman",
-					"rust_analyzer",
-					"tinymist",
-				},
+				ensure_installed = ensure_installed,
+				-- Servers are enabled in the nvim-lspconfig block below, only when
+				-- their requirements are met; don't let mason-lspconfig bypass that.
+				automatic_enable = false,
 			})
 		end,
 	},
@@ -70,11 +77,32 @@ return {
 				"tinymist",
 			}
 
+			-- Extra system tools a server needs besides its own binary.
+			local requires = { rust_analyzer = "cargo" }
+			-- Binary for servers whose lspconfig `cmd` is a function.
+			local binaries = { jsonls = "vscode-json-language-server" }
+
+			-- Only enable a server whose binary exists (on PATH or in Mason's bin
+			-- dir, which may not be on PATH yet at this point) and whose extra
+			-- requirement is met. Otherwise opening that filetype errors on
+			-- machines without it (e.g. the homelab server has no npm/cargo).
+			local mason_bin = vim.fn.stdpath("data") .. "/mason/bin/"
+			local function available(server)
+				local cmd = vim.lsp.config[server] and vim.lsp.config[server].cmd
+				local bin = binaries[server] or (type(cmd) == "table" and cmd[1])
+				if bin and vim.fn.executable(bin) == 0 and not vim.uv.fs_stat(mason_bin .. bin) then
+					return false
+				end
+				return not requires[server] or vim.fn.executable(requires[server]) == 1
+			end
+
 			for _, server in ipairs(servers) do
 				vim.lsp.config[server] = {
 					capabilities = capabilities,
 				}
-				vim.lsp.enable(server)
+				if available(server) then
+					vim.lsp.enable(server)
+				end
 			end
 
 			-- Markdown is errors-only (see the markdownlint source in none-ls.lua):
